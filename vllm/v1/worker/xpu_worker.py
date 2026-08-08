@@ -112,10 +112,62 @@ class XPUWorker(Worker):
 
         # Now take memory snapshot after NCCL is initialized
         gc.collect()
-        torch.accelerator.empty_cache()
+        if not current_platform.is_xpu():
+            torch.accelerator.empty_cache()
+        else:
+            # On XPU, empty_cache() triggers a Level Zero driver race where
+            # getMemoryInfo() returns free=0 immediately after. Skip it;
+            # gc.collect() above is sufficient for baseline measurement.
+            pass
 
-        # take current memory snapshot
-        self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+        # XPU: synchronize to ensure Level Zero driver updates free-memory
+        # accounting after cache release / context init.
+        if hasattr(torch, 'xpu') and hasattr(torch.xpu, 'synchronize'):
+            torch.xpu.synchronize()
+            import time as _time
+            _time.sleep(0.1)
+
+        # take current memory snapshot (retry on XPU driver race)
+        import time as _time_retry
+        for _attempt in range(5):
+            self.init_snapshot = init_snapshot = MemorySnapshot(
+                device=self.device)
+            if init_snapshot.free_memory > 0 or init_snapshot.total_memory == 0:
+                break
+            logger.warning(
+                'MemorySnapshot returned free=0 on attempt %d/5, '
+                'retrying after sync+sleep (XPU driver race)...',
+                _attempt + 1)
+            # Try native PyTorch XPU memory query as fallback
+            try:
+                _native_free, _ = torch.xpu.mem_get_info(self.device)
+                if _native_free > 0:
+                    logger.info(
+                        'torch.xpu.mem_get_info reports free=%s GiB '
+                        '(overriding C++ op result)',
+                        format_gib(_native_free))
+                    init_snapshot.free_memory = _native_free
+                    break
+            except Exception:
+                pass
+            if hasattr(torch, 'xpu'):
+                torch.xpu.synchronize()
+            _time_retry.sleep(0.5)
+
+        # XPU: Level Zero driver persistently reports free=0 due to parent
+        # process SYCL context reservation. Override with total_memory since
+        # spawn gives the child its own allocatable address space.
+        if (init_snapshot.free_memory == 0
+                and init_snapshot.total_memory > 0
+                and current_platform.is_xpu()):
+            logger.warning(
+                'XPU Level Zero driver reports free=0 after %d retries. '
+                'Overriding free_memory with total_memory (%s GiB) — '
+                'parent SYCL context reservation is not shared with '
+                'spawned subprocess.',
+                5, format_gib(init_snapshot.total_memory))
+            init_snapshot.free_memory = init_snapshot.total_memory
+
         self.requested_memory = request_memory(init_snapshot, self.cache_config)
         logger.debug("worker init memory snapshot: %r", self.init_snapshot)
         logger.debug(
