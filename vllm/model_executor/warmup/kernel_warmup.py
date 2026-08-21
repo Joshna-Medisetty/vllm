@@ -103,7 +103,11 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     if not worker.use_v2_model_runner:
         # Pooling models do not use the generation slot-mapping path.
-        if not worker.model_runner.is_pooling_model:
+        # Skip on XPU: the Intel Triton backend's spirv_utils compilation
+        # may fail due to SYCL library version mismatches; the kernel will
+        # be JIT-compiled on first actual use instead.
+        if (not worker.model_runner.is_pooling_model
+                and not current_platform.is_xpu()):
             warm_v1_block_table_kernels(worker.model_runner)
         # The KV-block zeroing kernel is driven by the scheduler's
         # `new_block_ids_to_zero`, so no dummy run ever reaches it.
