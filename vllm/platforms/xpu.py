@@ -94,6 +94,16 @@ def get_mem_info_wrapper(
     # Call the underlying C++ implementation
     free, total = torch.ops._C_cache_ops.getMemoryInfo(device)
 
+    # Fallback: custom op may return 0 free in spawned subprocess contexts
+    # before the Level Zero context is fully initialized.
+    if free == 0 and total > 0:
+        logger.warning(
+            "getMemoryInfo returned 0 free bytes for device %s with %d total; "
+            "falling back to torch.xpu.mem_get_info",
+            device, total,
+        )
+        free, total = torch.xpu.mem_get_info(device)
+
     return free, total
 
 
