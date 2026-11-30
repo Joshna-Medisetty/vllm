@@ -126,6 +126,77 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         output = (M, K)
         return (workspace1, workspace2, output)
 
+    def _keep_relayouted_uva_weights_on_host(
+        self,
+        uva_weights: list[torch.Tensor],
+        uva_ptrs: set[int],
+        uva_numels: set[int],
+    ) -> None:
+        """Move expert weights that XpuFusedMoe relayouted onto the device back to pinned host memory.
+
+        UVA CPU offload (cpu_offload_gb) only keeps experts off the device while
+        those weights stay host tensors exposed as accelerator views.
+        """
+        from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+        impl = self.fused_moe_impl
+        host_refs: list[torch.Tensor] = []
+
+        def to_host_view(t: torch.Tensor) -> torch.Tensor:
+            cpu = t.detach().to("cpu").pin_memory()
+            host_refs.append(cpu)
+            view = get_accelerator_view_from_cpu_tensor(cpu)
+            uva_ptrs.add(view.data_ptr())
+            return view
+
+        def needs_move(t: object) -> bool:
+            return (
+                isinstance(t, torch.Tensor)
+                and t.device.type == "xpu"
+                and t.numel() in uva_numels
+                and t.data_ptr() not in uva_ptrs
+            )
+
+        moved = 0
+        # In-place relayout may have swapped the parameter storage itself.
+        for w in uva_weights:
+            if needs_move(w):
+                w.data = to_host_view(w.data)
+                moved += 1
+
+        if isinstance(impl, torch.nn.Module):
+            for t in list(impl.parameters()) + list(impl.buffers()):
+                if needs_move(t):
+                    t.data = to_host_view(t.data)
+                    moved += 1
+
+        for name, value in list(getattr(impl, "__dict__", {}).items()):
+            if isinstance(value, torch.nn.Parameter):
+                if needs_move(value):
+                    value.data = to_host_view(value.data)
+                    moved += 1
+            elif needs_move(value):
+                setattr(impl, name, to_host_view(value))
+                moved += 1
+            elif isinstance(value, (list, tuple)) and any(needs_move(v) for v in value):
+                new_items = [to_host_view(v) if needs_move(v) else v for v in value]
+                setattr(impl, name, type(value)(new_items))
+                moved += 1
+
+        if moved:
+            impl._vllm_uva_host_refs = host_refs
+            torch.xpu.empty_cache()
+
+    def _move_uva_weights_after_relayout(self, w1: torch.Tensor, w2: torch.Tensor) -> None:
+        uva_weights = [w for w in (w1, w2) if getattr(w, "_vllm_is_uva_offloaded", False)]
+        if not uva_weights:
+            return
+        self._keep_relayouted_uva_weights_on_host(
+            uva_weights,
+            {w.data_ptr() for w in uva_weights},
+            {w.numel() for w in uva_weights},
+        )
+
     def _weights_match(self, w1: torch.Tensor, w2: torch.Tensor) -> bool:
         return (
             self.fused_moe_impl is not None
@@ -173,6 +244,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             expert_map=expert_map,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
         )
+        self._move_uva_weights_after_relayout(w1, w2)
         self._weight_bindings = weight_bindings
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -188,6 +260,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         assert self.fused_moe_impl is not None
         if not is_weights_pre_processed():
             self.fused_moe_impl.prepack_weights()
+            self._move_uva_weights_after_relayout(self._layer.w13_weight, self._layer.w2_weight)
 
     def apply(
         self,
