@@ -132,7 +132,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         uva_ptrs: set[int],
         uva_numels: set[int],
     ) -> None:
-        """Move expert weights that XpuFusedMoe relayouted onto the device back to pinned host memory.
+        """Return relayouted UVA expert weights to pinned host memory.
 
         UVA CPU offload (cpu_offload_gb) only keeps experts off the device while
         those weights stay host tensors exposed as accelerator views.
@@ -187,8 +187,12 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             impl._vllm_uva_host_refs = host_refs
             torch.xpu.empty_cache()
 
-    def _move_uva_weights_after_relayout(self, w1: torch.Tensor, w2: torch.Tensor) -> None:
-        uva_weights = [w for w in (w1, w2) if getattr(w, "_vllm_is_uva_offloaded", False)]
+    def _move_uva_weights_after_relayout(
+        self, w1: torch.Tensor, w2: torch.Tensor
+    ) -> None:
+        uva_weights = [
+            w for w in (w1, w2) if getattr(w, "_vllm_is_uva_offloaded", False)
+        ]
         if not uva_weights:
             return
         self._keep_relayouted_uva_weights_on_host(
@@ -260,7 +264,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         assert self.fused_moe_impl is not None
         if not is_weights_pre_processed():
             self.fused_moe_impl.prepack_weights()
-            self._move_uva_weights_after_relayout(self._layer.w13_weight, self._layer.w2_weight)
+            self._move_uva_weights_after_relayout(
+                self._layer.w13_weight, self._layer.w2_weight
+            )
 
     def apply(
         self,
